@@ -1,10 +1,11 @@
 /** jishu-registry 共享库：限速的 fetch、npm 搜索翻页、下载量抓取。无第三方依赖（Node >= 20）。 */
 
 export const NPM_REGISTRY = "https://registry.npmjs.org";
-// manifest 从镜像取（同一份 npm 数据、限速宽松）；下载量必须官方（镜像的统计是自己的 CDN 流量，语义不同）
+// manifest 和下载量都从镜像取（同一份 npm 数据 / 镜像自己的下载量统计，限速宽松）；
+// 官方下载量接口 api.npmjs.org 对 GitHub Actions 的 IP 段在网络层封锁（实测见 lib 头注与决策清单 E(需求15)-7）
 export const NPM_MIRROR = "https://registry.npmmirror.com";
 export const NPM_SEARCH = `${NPM_REGISTRY}/-/v1/search`;
-export const NPM_DOWNLOADS = "https://api.npmjs.org/downloads/point/last-week";
+export const MIRROR_DOWNLOADS = "https://registry.npmmirror.com/downloads/point/last-week";
 export const JSDELIVR_API = "https://data.jsdelivr.com/v1/packages/npm";
 export const KEYWORD = "pi-package";
 export const UA = "jishu-registry-updater/1.0 (+https://github.com/wang5766171/jishu-registry)";
@@ -35,13 +36,13 @@ export async function mapLimit(items, limit, fn) {
   return results;
 }
 
-/* —— 按域名的令牌桶限速：api.npmjs.org 对单 IP 打多了不回 429 而是直接在网络层丢连接
-   （实测：几十分钟里一个请求都完不成）。把每个域的请求排成匀速队列，遇 429 全域冷却并自适应降速；
-   分片跑在多个 runner（不同 IP）上，每片只摊到一小部分请求，避开这个封锁 —— */
+/* —— 按域名的令牌桶限速：registry.npmjs.org 的搜索翻页、镜像和 jsDelivr 都限速礼貌一点。
+   注意 api.npmjs.org（官方下载量接口）不能用：它对 GitHub Actions 的 IP 段在网络层直接丢连接
+   （实测两轮：单 IP 每小时几百个预算 + 20 个全新分片 IP 全部被丢，均无 HTTP 响应），
+   所以下载量改用 npmmirror 镜像的统计（见 fetchDownloads；字段语义的变化记在决策清单 E(需求15)-7）—— */
 const HOST_LIMITS = {
-  "api.npmjs.org": 0.8, // 下载量接口对单 IP 极严（实测每小时约几百个的预算，超了网络层丢连接）；分片后每片只有 ~260 个，1.25s/个
   "registry.npmjs.org": 8, // 只剩搜索翻页用
-  "registry.npmmirror.com": 10, // 镜像宽松，但也要分片共用
+  "registry.npmmirror.com": 10, // 镜像宽松：manifest + 下载量都走它，仍限速礼貌一点
   "data.jsdelivr.com": 10,
 };
 const HOST_RATE_FLOOR = 0.8; // 降速下限（请求/秒）
@@ -179,9 +180,11 @@ export async function searchAllPackages({ maxPages = SEARCH_MAX_PAGES, limit = 0
 /* ---------------------------------------------------------------- 下载量 */
 
 /**
- * 取一批包名的最近一周下载量：全部逐包单查（批量接口比单查严得多，且 scope 包不支持批量）。
+ * 取一批包名的最近一周下载量——走 npmmirror 镜像的统计接口（0.15s/个、不限量；
+ * 官方 api.npmjs.org 对 GitHub Actions IP 段在网络层封锁，用不了，见 lib 头注）。
+ * 注意语义：这是镜像 CDN 的周下载量（以国内流量为主），不是 npm 官方全球统计。
  * 返回 { downloads: Map<name, number>, unresolved: Set<name> }——
- * unresolved 是查了但没拿到值的（网络层被丢、接口错误）；调用方决定补查还是记 0。
+ * 404（镜像无数据：0 下载或不存在）记 0；网络/HTTP 错误进 unresolved，调用方补查或记 0。
  */
 export async function fetchDownloads(names) {
   const downloads = new Map();
@@ -189,13 +192,14 @@ export async function fetchDownloads(names) {
   const all = [...new Set(names)];
 
   let done = 0;
-  await mapLimit(all, 3, async (name) => {
-    const { json } = await getJson(`${NPM_DOWNLOADS}/${name}`, { retries: 3 });
+  await mapLimit(all, 8, async (name) => {
+    const { status, json } = await getJson(`${MIRROR_DOWNLOADS}/${name}`, { retries: 3 });
     if (json && typeof json.downloads === "number") downloads.set(name, json.downloads);
+    else if (status === 404) downloads.set(name, 0); // 镜像无数据 = 0 下载（不区分不存在与零流量，反正未下架的在清单外）
     else unresolved.add(name);
     done++;
-    if (done % 100 === 0) {
-      console.log(`  downloads: ${done}/${all.length}（冷却 ${stats.cooldowns} 次，速率 ${hostRate("api.npmjs.org").toFixed(2)}/s）`);
+    if (done % 200 === 0) {
+      console.log(`  downloads: ${done}/${all.length}（冷却 ${stats.cooldowns} 次）`);
     }
   });
 

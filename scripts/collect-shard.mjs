@@ -2,19 +2,19 @@
 /**
  * 分片数据采集（工作流 matrix 每个分片一个 runner / 一个 IP）。
  *
- * 背景：api.npmjs.org 对单 IP 打多了会在网络层丢连接（实测每小时预算只有几百个请求，
- * 超了不是 429 而是直接挂起），一个 runner 扛 5250 个包（62% 是 scope、只能单查）跑不完。
- * 分片后每个 runner 只处理 ~1/20 的包（约 260 个，全部单查、匀速 1.25s/个），几分钟跑完；
- * 判定也在分片做完（manifest 走 npmmirror 镜像，同一份 npm 数据），产物经 artifact 交给
- * finalize 合并、排序、写清单、推送。
+ * 为什么要分片：官方下载量接口 api.npmjs.org 对 GitHub Actions 的 IP 段在网络层直接丢连接
+ * （实测两轮：单 IP 每小时几百个预算；换 20 个全新分片 IP 也全部被丢），下载量改用
+ * npmmirror 镜像的统计接口（语义变化记在决策清单 E(需求15)-7，README 字段表有标注）。
+ * 分片照旧保留：搜索翻页（registry 429 限流）和 5000+ 包的逐包处理分摊到 20 个 runner，
+ * 全程 ~10 分钟跑完；产物经 artifact 交给 finalize 合并、排序、写清单、推送。
  *
  * 用法：node scripts/collect-shard.mjs --shard 0 --shards 20 --out /tmp/shard-0.json
  *   可选 --limit K（小样本验证：只搜前 K 个）、--max-pages P
  *
- * 产物 JSON：{ shard, shards, searchedAt, candidates: [已判定的候选] }
+ * 产物 JSON：{ shard, shards, searchedAt, candidates: [已判定的候选], unresolved: [...] }
  * candidate：{name, version, description, date, keywords, repository,
  *             downloads?, categories, installable, pending, unpublished?}
- * downloads 缺失/unresolved 的条目由 finalize 补查；unpublished 的被 finalize 丢弃。
+ * downloads 缺失的条目由 finalize 补查；unpublished 的被 finalize 丢弃。
  */
 
 import { writeFileSync } from "node:fs";
@@ -70,7 +70,7 @@ const slice = candidates.filter((_, i) => i % shards === shard);
 const scopedCount = slice.filter((c) => c.name.startsWith("@")).length;
 console.log(`step2 本片：${slice.length} 个（scope ${scopedCount}）`);
 
-// 2. 下载量（api.npmjs.org，全单查、匀速）
+// 2. 下载量（镜像统计接口，快且不限量）
 const fetched = await fetchDownloads(slice.map((c) => c.name));
 for (const c of slice) {
   if (fetched.downloads.has(c.name)) c.downloads = fetched.downloads.get(c.name);

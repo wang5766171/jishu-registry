@@ -10,7 +10,7 @@
 
 - 工作流：`.github/workflows/update-registry.yml`（GitHub Actions，Linux）。每天 UTC 21:00（北京时间次日 05:00）定时跑一次，也支持手动触发（workflow_dispatch）。
 - 脚本（Node 20+，无第三方依赖）：`scripts/lib.mjs`（限速 fetch / 搜索翻页 / 下载量 / manifest 判定的共享库）+ `scripts/collect-shard.mjs`（分片采集）+ `scripts/update-registry.mjs`（合并生成清单）。
-- 为什么分 20 片跑：api.npmjs.org（下载量）对单 IP 打多了会在网络层丢连接（实测每小时预算只有几百个请求，而带 `pi-package` 关键字的包 62% 是 scope、只能单查，共 3300+ 个）。所以 collect 任务用 matrix 起 20 个 runner（各一个 IP），每片只处理约 1/20 的包：搜索切片 → 下载量全单查（匀速 ~1.25s/个）→ manifest 从 npmmirror 镜像取（同一份 npm 数据）判定类别与可装性；产物经 artifact 汇总。finalize 合并 → 补少量缺下载量的 → 排序 → jsDelivr 文件树判定前 300 里的约定目录包 → 写两份清单。
+- 为什么分 20 片跑：搜索翻页（registry 429 限流）和 5000+ 包的逐包处理分摊到 20 个 runner（matrix，各一 IP），全程 ~10 分钟。collect 每片：搜索切片 → 下载量（走 npmmirror 镜像统计接口，0.15s/个；**官方 api.npmjs.org 对 GitHub Actions 的 IP 段在网络层封锁，用不了**——实测两轮，见决策清单 E(需求15)-7，因此 `downloads` 字段的语义是**镜像统计的周下载量（以国内流量为主），不是 npm 官方全球统计**）→ manifest 也从镜像取（同一份 npm 数据）判定类别与可装性；产物经 artifact 汇总。finalize 合并 → 补少量缺下载量的 → 排序 → jsDelivr 文件树判定前 300 里的约定目录包 → 写两份清单。
 - 推送：有变化才提交（finalize 里 commit 推 GitHub master，同一提交推 Gitee master）；清单没变不提交。
 - 推 Gitee / GitHub 都走 git（credential helper 分别从 `GITEE_TOKEN` / `GITHUB_TOKEN` 环境变量注入，错误信息里不会出现令牌）。
 
@@ -56,7 +56,7 @@ https://raw.githubusercontent.com/wang5766171/jishu-registry/master/lists/all.js
 | `version` | string | 最新版本 |
 | `releasedAt` | string | 最近发布时间（ISO，来自 npm 搜索索引） |
 | `categories` | string[] | 类别，取值 `extension` / `skill` / `prompt` / `theme`（看包自己怎么声明的，多类别按 扩展 > 技能 > 提示词 > 主题 排序） |
-| `downloads` | number | 最近一周下载量 |
+| `downloads` | number | 最近一周下载量（**npmmirror 镜像统计，以国内流量为主**；官方接口对 Actions IP 段封锁，来源见 `meta.downloadsSource`） |
 | `repository` | string | 仓库地址（https 规范化）；没有时不带此字段 |
 
 没有 `npmUrl` 字段——机枢按 `https://www.npmjs.com/package/<name>` 自行拼接。

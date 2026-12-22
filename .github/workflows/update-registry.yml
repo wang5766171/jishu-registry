@@ -3,10 +3,11 @@ name: update-registry
 # 每天把 npm 上带 pi-package 关键字的包整理成清单（常用 300 + 全量），同时推 GitHub 和 Gitee。
 # 做法：02-详细设计与实施方案 §2.1、§2.2。清单没变时不提交（脚本自己判断）。
 #
-# 为什么分片：api.npmjs.org（下载量）对单 IP 打多了会在网络层丢连接（每小时预算只有几百个请求，
-# 而全部包里 62% 是 scope、只能单查，共 3300+ 个）。所以 collect 任务用 matrix 起 20 个 runner
-# （各一个 IP），每片只处理 ~260 个包（搜索切片 → 下载量单查 → manifest 镜像判定），判定结果
-# 也留在产物里；finalize 合并产物 → 补少量缺下载量的 → 排序 → jsDelivr 前 300 → 写清单 → 推两边。
+# 为什么分 20 片：搜索翻页（registry 429 限流）和 5000+ 包的逐包处理分摊到 20 个 runner，
+# 全程 ~10 分钟；下载量走 npmmirror 镜像的统计接口（官方 api.npmjs.org 对 GitHub Actions
+# 的 IP 段在网络层封锁，实测两轮均被丢，字段语义的变化记在决策清单 E(需求15)-7）。
+# collect 任务：每片搜索切片 → 下载量（镜像）→ manifest（镜像）判定；finalize 合并 →
+# 补缺 → 排序 → jsDelivr 前 300 → 写清单 → 推两边。
 
 on:
   schedule:

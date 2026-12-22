@@ -219,6 +219,7 @@ async function main() {
     generatedAt: nowIso,
     source: "https://registry.npmjs.org/-/v1/search?text=keywords:pi-package",
     keyword: "pi-package",
+    downloadsSource: "https://registry.npmmirror.com/downloads/point/last-week（镜像统计，以国内流量为主，非 npm 官方全球统计）",
     downloadsWindow: "last-week",
     sortOrder: "downloads desc",
     counts: {
