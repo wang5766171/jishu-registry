@@ -9,10 +9,10 @@
 ## 定时任务
 
 - 工作流：`.github/workflows/update-registry.yml`（GitHub Actions，Linux）。每天 UTC 21:00（北京时间次日 05:00）定时跑一次，也支持手动触发（workflow_dispatch）。
-- 脚本：`scripts/update-registry.mjs`（Node 20+，无第三方依赖）。
-- 做的事：npm 官方源搜索 `keywords:pi-package` 翻到底 → 逐包取 manifest 判定类别与可装性（从 npmmirror 镜像取，同一份 npm 数据；api.npmjs.org 对单 IP 限流严，元数据放镜像取更快）→ 查最近一周下载量（官方 api.npmjs.org，批量接口一次 128 个以内、带 `@` 的包单个查；官方对 IP 限流紧，脚本带令牌桶限速与 429 冷却，全量一趟约 30~60 分钟）→ 按下载量排序 → 写两份清单。
-- 推送：有变化才提交（commit 推 GitHub master，同一提交推 Gitee master，令牌 `GITEE_TOKEN` 只从 Actions secrets 引用）；清单没变不提交。
-- 推 Gitee 走 git（credential helper 从 `GITEE_TOKEN` 环境变量注入，错误信息里不会出现令牌）。
+- 脚本（Node 20+，无第三方依赖）：`scripts/lib.mjs`（限速 fetch / 搜索翻页 / 下载量 / manifest 判定的共享库）+ `scripts/collect-shard.mjs`（分片采集）+ `scripts/update-registry.mjs`（合并生成清单）。
+- 为什么分 20 片跑：api.npmjs.org（下载量）对单 IP 打多了会在网络层丢连接（实测每小时预算只有几百个请求，而带 `pi-package` 关键字的包 62% 是 scope、只能单查，共 3300+ 个）。所以 collect 任务用 matrix 起 20 个 runner（各一个 IP），每片只处理约 1/20 的包：搜索切片 → 下载量全单查（匀速 ~1.25s/个）→ manifest 从 npmmirror 镜像取（同一份 npm 数据）判定类别与可装性；产物经 artifact 汇总。finalize 合并 → 补少量缺下载量的 → 排序 → jsDelivr 文件树判定前 300 里的约定目录包 → 写两份清单。
+- 推送：有变化才提交（finalize 里 commit 推 GitHub master，同一提交推 Gitee master）；清单没变不提交。
+- 推 Gitee / GitHub 都走 git（credential helper 分别从 `GITEE_TOKEN` / `GITHUB_TOKEN` 环境变量注入，错误信息里不会出现令牌）。
 
 ## 清单文件（机枢取这里）
 
@@ -73,8 +73,11 @@ https://raw.githubusercontent.com/wang5766171/jishu-registry/master/lists/all.js
 ```
 jishu-registry/
 ├── README.md                        ← 本文件（清单文件与字段集的接口说明）
-├── .github/workflows/update-registry.yml   ← 定时任务工作流
-├── scripts/update-registry.mjs      ← 清单生成脚本
+├── .github/workflows/update-registry.yml   ← 定时任务工作流（20 分片采集 + finalize）
+├── scripts/
+│   ├── lib.mjs                      ← 共享库：限速 fetch、搜索翻页、下载量、manifest 判定
+│   ├── collect-shard.mjs            ← 分片采集（工作流 matrix 每片一个 runner）
+│   └── update-registry.mjs          ← finalize：合并产物、排序、写清单
 └── lists/
     ├── popular.json                 ← 常用清单（前 300）
     └── all.json                     ← 全量清单

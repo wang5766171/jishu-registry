@@ -2,6 +2,11 @@ name: update-registry
 
 # 每天把 npm 上带 pi-package 关键字的包整理成清单（常用 300 + 全量），同时推 GitHub 和 Gitee。
 # 做法：02-详细设计与实施方案 §2.1、§2.2。清单没变时不提交（脚本自己判断）。
+#
+# 为什么分片：api.npmjs.org（下载量）对单 IP 打多了会在网络层丢连接（每小时预算只有几百个请求，
+# 而全部包里 62% 是 scope、只能单查，共 3300+ 个）。所以 collect 任务用 matrix 起 20 个 runner
+# （各一个 IP），每片只处理 ~260 个包（搜索切片 → 下载量单查 → manifest 镜像判定），判定结果
+# 也留在产物里；finalize 合并产物 → 补少量缺下载量的 → 排序 → jsDelivr 前 300 → 写清单 → 推两边。
 
 on:
   schedule:
@@ -16,11 +21,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  update:
+  collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+      fail-fast: false
     steps:
-      # 钉到 commit SHA（防 tag 被改指的供应链风险）；不持久化凭据（凭据只经 helper 现取现用，不落 .git/config）
+      # 钉到 commit SHA（防 tag 被改指的供应链风险）；不持久化凭据（本段不推仓库）
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
@@ -29,11 +38,42 @@ jobs:
         with:
           node-version: 20
 
-      - name: 更新清单
+      - name: 采集本片数据
+        run: |
+          node scripts/collect-shard.mjs --shard ${{ matrix.shard }} --shards 20 --out /tmp/shard-${{ matrix.shard }}.json
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: /tmp/shard-${{ matrix.shard }}.json
+          retention-days: 1
+          if-no-files-found: error
+
+  finalize:
+    needs: collect
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+
+      - name: 收分片产物
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: shard-*
+          path: /tmp/dl
+          merge-multiple: true
+
+      - name: 合并生成清单
         id: update
         run: |
           set -o pipefail
-          node scripts/update-registry.mjs 2>&1 | tee /tmp/update-registry.log
+          node scripts/update-registry.mjs --downloads-dir /tmp/dl 2>&1 | tee /tmp/update-registry.log
           last=$(grep '^RESULT:' /tmp/update-registry.log | tail -1)
           if [ "$last" = "RESULT: changed" ]; then
             echo "changed=yes" >> "$GITHUB_OUTPUT"
