@@ -1,0 +1,72 @@
+name: update-registry
+
+# 每天把 npm 上带 pi-package 关键字的包整理成清单（常用 300 + 全量），同时推 GitHub 和 Gitee。
+# 做法：02-详细设计与实施方案 §2.1、§2.2。清单没变时不提交（脚本自己判断）。
+
+on:
+  schedule:
+    - cron: "0 21 * * *" # UTC 21:00 = 北京时间次日 05:00
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-registry
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # 钉到 commit SHA（防 tag 被改指的供应链风险）
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+
+      - name: 更新清单
+        id: update
+        run: |
+          set -o pipefail
+          output=$(node scripts/update-registry.mjs 2>&1)
+          echo "$output"
+          last=$(echo "$output" | grep '^RESULT:' | tail -1)
+          if [ "$last" = "RESULT: changed" ]; then
+            echo "changed=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=no" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 提交并推 GitHub
+        if: steps.update.outputs.changed == 'yes'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add lists/
+          git commit -m "registry: daily update $(date -u +%F)"
+          git push origin master
+
+      - name: 推 Gitee（令牌只从 secrets 引用，不回显、不进代码）
+        if: steps.update.outputs.changed == 'yes'
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          git remote add gitee "https://gitee.com/wangzwa/jishu-registry.git"
+          git config credential.https://gitee.com.helper '!f() { echo "username=wangzwa"; echo "password=${GITEE_TOKEN}"; }; f'
+          git push gitee master
+
+      - name: 摘要
+        if: always()
+        run: |
+          if [ -f lists/popular.json ]; then
+            node -e "
+              const p = require('./lists/popular.json');
+              const a = require('./lists/all.json');
+              console.log('popular: ' + p.packages.length + ' 条；all: ' + a.packages.length + ' 条；generatedAt: ' + a.meta.generatedAt);
+              console.log('top3: ' + p.packages.slice(0,3).map(x => x.name + ' (' + x.downloads + ')').join(', '));
+            " >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+          echo "changed=${{ steps.update.outputs.changed == 'yes' && '是（已提交两边）' || '否（清单没变）' }}" >> "$GITHUB_STEP_SUMMARY"
