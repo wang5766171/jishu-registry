@@ -47,6 +47,7 @@ const MAX_PAGES_OPT = opt("max-pages"); // 限制搜索页数（小样本验证�
 const LIMIT_OPT = opt("limit"); // 限制候选包数（小样本验证用）
 
 const NPM_REGISTRY = "https://registry.npmjs.org";
+const NPM_MIRROR = "https://registry.npmmirror.com"; // manifest 从镜像取（同一份 npm 数据，限速宽松）；下载量必须官方（镜像的统计是自己的 CDN 流量，语义不同）
 const NPM_SEARCH = `${NPM_REGISTRY}/-/v1/search`;
 const NPM_DOWNLOADS = "https://api.npmjs.org/downloads/point/last-week";
 const JSDELIVR_API = "https://data.jsdelivr.com/v1/packages/npm";
@@ -62,6 +63,56 @@ const LIST_DIR = "lists";
 
 const UA = "jishu-registry-updater/1.0 (+https://github.com/wang5766171/jishu-registry)";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* —— 按域名的令牌桶限速：api.npmjs.org 对 CI 的 IP 限得很紧（实测 429 风暴把速率压到 0.9 请求/秒），
+   并发重试风暴只会更糟；把每个域的请求排成匀速队列，遇 429 全域冷却并自适应降速 —— */
+const HOST_LIMITS = {
+  "api.npmjs.org": 1.5, // 下载量接口限得很紧（实测持续 429），起步 1.5 请求/秒，自适应降
+  "registry.npmjs.org": 8, // 只剩搜索翻页用
+  "registry.npmmirror.com": 12, // 镜像宽松
+  "data.jsdelivr.com": 10,
+};
+const HOST_RATE_FLOOR = 0.8; // 降速下限（请求/秒）
+const buckets = new Map(); // host -> {tokens, last, rate, cooldownUntil}
+let cooldownCount = 0;
+
+function bucketFor(host) {
+  let b = buckets.get(host);
+  if (!b) {
+    b = { rate: HOST_LIMITS[host] ?? 10, tokens: 2, last: Date.now(), cooldownUntil: 0 };
+    buckets.set(host, b);
+  }
+  return b;
+}
+
+async function rateGate(host) {
+  const b = bucketFor(host);
+  for (;;) {
+    const now = Date.now();
+    if (now < b.cooldownUntil) {
+      await sleep(b.cooldownUntil - now);
+      continue;
+    }
+    const elapsed = (now - b.last) / 1000;
+    b.tokens = Math.min(b.rate, b.tokens + elapsed * b.rate);
+    b.last = now;
+    if (b.tokens >= 1) {
+      b.tokens -= 1;
+      return;
+    }
+    await sleep(Math.ceil(((1 - b.tokens) / b.rate) * 1000));
+  }
+}
+
+function noteBackoff(host, status) {
+  const b = bucketFor(host);
+  b.cooldownUntil = Date.now() + 15000; // 全域冷却：这个域的所有在途/后续请求都等 15s
+  b.rate = Math.max(HOST_RATE_FLOOR, b.rate * 0.7); // 自适应降速
+  cooldownCount++;
+  if (cooldownCount <= 5 || cooldownCount % 25 === 0) {
+    console.log(`  限流冷却 #${cooldownCount}: ${host} HTTP ${status}，全域冷却 15s、降速到 ${b.rate.toFixed(2)}/s`);
+  }
+}
 
 /** 有限并发 map，保持输入顺序。 */
 async function mapLimit(items, limit, fn) {
@@ -81,11 +132,12 @@ async function mapLimit(items, limit, fn) {
 }
 
 /** 带 429/5xx 退避与重试的 GET。returns { status, json, failed } */
-let backoffCount = 0;
 async function getJson(url, { retries = 3, timeoutMs = 30000 } = {}) {
+  const host = new URL(url).host;
   let lastErr = null;
   let lastStatus = 0;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    await rateGate(host);
     try {
       const res = await fetch(url, {
         headers: { "user-agent": UA, accept: "application/json" },
@@ -94,10 +146,7 @@ async function getJson(url, { retries = 3, timeoutMs = 30000 } = {}) {
       lastStatus = res.status;
       if (res.status === 404) return { status: 404, json: null, failed: false };
       if (res.status === 429 || res.status >= 500) {
-        backoffCount++;
-        if (backoffCount <= 5 || backoffCount % 50 === 0) {
-          console.log(`  backoff #${backoffCount}: HTTP ${res.status}，第 ${attempt + 1} 次尝试，等 ${1000 * 3 ** attempt}ms —— ${url.slice(0, 90)}`);
-        }
+        noteBackoff(host, res.status);
         lastErr = new Error(`HTTP ${res.status}`);
         await sleep(1000 * 3 ** attempt);
         continue;
@@ -172,7 +221,8 @@ async function fetchDownloads(names) {
   const plain = names.filter((n) => !isScoped(n));
   const scoped = names.filter(isScoped);
 
-  // 非 scope 包：批量（接口一次最多 128 个；按包数与 URL 长度切批）
+  // 非 scope 包：批量（接口一次最多 128 个；按包数与 URL 长度切批）——与 scope 单查共用同一域名，
+  // 令牌桶统一排队
   const batches = [];
   let cur = [];
   let urlLen = 0;
@@ -188,7 +238,7 @@ async function fetchDownloads(names) {
   }
   if (cur.length) batches.push(cur);
 
-  await mapLimit(batches, 6, async (batch, bi) => {
+  await mapLimit(batches, 4, async (batch, bi) => {
     const { json } = await getJson(`${NPM_DOWNLOADS}/${batch.join(",")}`, { retries: 3 });
     if (json && json.downloads) {
       for (const [pkg, info] of Object.entries(json.downloads)) {
@@ -197,19 +247,19 @@ async function fetchDownloads(names) {
     } else if (json === null) {
       console.log(`downloads: 批量第 ${bi + 1} 批失败（404/错误），本批记 0`);
     }
-    await sleep(60);
   });
 
   // scope 包：只能单个查
   let scopedDone = 0;
-  await mapLimit(scoped, 8, async (name) => {
+  await mapLimit(scoped, 6, async (name) => {
     const { json } = await getJson(`${NPM_DOWNLOADS}/${name}`, { retries: 3 });
     downloads.set(name, json && typeof json.downloads === "number" ? json.downloads : 0);
     scopedDone++;
-    if (scopedDone % 200 === 0) console.log(`  downloads: scoped ${scopedDone}/${scoped.length}`);
-    await sleep(40);
+    if (scopedDone % 500 === 0) {
+      console.log(`  downloads: scoped ${scopedDone}/${scoped.length}（冷却 ${cooldownCount} 次，速率 ${bucketFor("api.npmjs.org").rate.toFixed(2)}/s）`);
+    }
   });
-  console.log(`step2 完成：非 scope ${plain.length} 个（${batches.length} 批）、scope ${scoped.length} 个单个查`);
+  console.log(`step2 完成：非 scope ${plain.length} 个（${batches.length} 批）、scope ${scoped.length} 个单个查；冷却 ${cooldownCount} 次`);
 
   return downloads;
 }
@@ -327,14 +377,14 @@ async function main() {
   // 3. manifest 逐包判定
   const scopedCount = candidates.filter((c) => isScoped(c.name)).length;
   console.log(`step2 详情：非 scope ${candidates.length - scopedCount}、scope ${scopedCount}`);
-  console.log("step3 manifest 判定（/<name>/latest，并发 12）…");
+  console.log("step3 manifest 判定（镜像 /latest，并发 12）…");
   let unpublished = 0;
   let manifestFailed = 0;
-  let judged = 0;
-  await mapLimit(candidates, 12, async (c) => {
-    const { status, json, failed } = await getJson(`${NPM_REGISTRY}/${encodeURIComponent(c.name)}/latest`, { retries: 3 });
-    judged++;
-    if (judged % 500 === 0) console.log(`  manifest ${judged}/${candidates.length}（退避累计 ${backoffCount} 次）`);
+  await mapLimit(candidates, 12, async (c, i) => {
+    const { status, json, failed } = await getJson(`${NPM_MIRROR}/${encodeURIComponent(c.name)}/latest`, { retries: 3 });
+    if ((i + 1) % 500 === 0) {
+      console.log(`  manifest ${i + 1}/${candidates.length}（冷却 ${cooldownCount} 次，镜像速率 ${bucketFor("registry.npmmirror.com").rate.toFixed(2)}/s）`);
+    }
     if (status === 404) {
       c.unpublished = true;
       unpublished++;

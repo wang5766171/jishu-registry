@@ -10,7 +10,7 @@
 
 - 工作流：`.github/workflows/update-registry.yml`（GitHub Actions，Linux）。每天 UTC 21:00（北京时间次日 05:00）定时跑一次，也支持手动触发（workflow_dispatch）。
 - 脚本：`scripts/update-registry.mjs`（Node 20+，无第三方依赖）。
-- 做的事：npm 官方源搜索 `keywords:pi-package` 翻到底 → 逐包取 manifest 判定类别与可装性 → 查最近一周下载量（批量接口一次 128 个以内，带 `@` 的包单个查）→ 按下载量排序 → 写两份清单。
+- 做的事：npm 官方源搜索 `keywords:pi-package` 翻到底 → 逐包取 manifest 判定类别与可装性（从 npmmirror 镜像取，同一份 npm 数据；api.npmjs.org 对单 IP 限流严，元数据放镜像取更快）→ 查最近一周下载量（官方 api.npmjs.org，批量接口一次 128 个以内、带 `@` 的包单个查；官方对 IP 限流紧，脚本带令牌桶限速与 429 冷却，全量一趟约 30~60 分钟）→ 按下载量排序 → 写两份清单。
 - 推送：有变化才提交（commit 推 GitHub master，同一提交推 Gitee master，令牌 `GITEE_TOKEN` 只从 Actions secrets 引用）；清单没变不提交。
 - 推 Gitee 走 git（credential helper 从 `GITEE_TOKEN` 环境变量注入，错误信息里不会出现令牌）。
 
