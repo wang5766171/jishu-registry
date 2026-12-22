@@ -81,6 +81,7 @@ async function mapLimit(items, limit, fn) {
 }
 
 /** 带 429/5xx 退避与重试的 GET。returns { status, json, failed } */
+let backoffCount = 0;
 async function getJson(url, { retries = 3, timeoutMs = 30000 } = {}) {
   let lastErr = null;
   let lastStatus = 0;
@@ -93,6 +94,10 @@ async function getJson(url, { retries = 3, timeoutMs = 30000 } = {}) {
       lastStatus = res.status;
       if (res.status === 404) return { status: 404, json: null, failed: false };
       if (res.status === 429 || res.status >= 500) {
+        backoffCount++;
+        if (backoffCount <= 5 || backoffCount % 50 === 0) {
+          console.log(`  backoff #${backoffCount}: HTTP ${res.status}，第 ${attempt + 1} 次尝试，等 ${1000 * 3 ** attempt}ms —— ${url.slice(0, 90)}`);
+        }
         lastErr = new Error(`HTTP ${res.status}`);
         await sleep(1000 * 3 ** attempt);
         continue;
@@ -196,11 +201,15 @@ async function fetchDownloads(names) {
   });
 
   // scope 包：只能单个查
-  await mapLimit(scoped, 10, async (name) => {
-    const { json } = await getJson(`${NPM_DOWNLOADS}/${encodeURIComponent(name)}`, { retries: 3 });
+  let scopedDone = 0;
+  await mapLimit(scoped, 8, async (name) => {
+    const { json } = await getJson(`${NPM_DOWNLOADS}/${name}`, { retries: 3 });
     downloads.set(name, json && typeof json.downloads === "number" ? json.downloads : 0);
+    scopedDone++;
+    if (scopedDone % 200 === 0) console.log(`  downloads: scoped ${scopedDone}/${scoped.length}`);
     await sleep(40);
   });
+  console.log(`step2 完成：非 scope ${plain.length} 个（${batches.length} 批）、scope ${scoped.length} 个单个查`);
 
   return downloads;
 }
@@ -316,11 +325,16 @@ async function main() {
   for (const c of candidates) c.downloads = downloads.get(c.name) ?? 0;
 
   // 3. manifest 逐包判定
-  console.log("step3 manifest 判定…");
+  const scopedCount = candidates.filter((c) => isScoped(c.name)).length;
+  console.log(`step2 详情：非 scope ${candidates.length - scopedCount}、scope ${scopedCount}`);
+  console.log("step3 manifest 判定（/<name>/latest，并发 12）…");
   let unpublished = 0;
   let manifestFailed = 0;
+  let judged = 0;
   await mapLimit(candidates, 12, async (c) => {
     const { status, json, failed } = await getJson(`${NPM_REGISTRY}/${encodeURIComponent(c.name)}/latest`, { retries: 3 });
+    judged++;
+    if (judged % 500 === 0) console.log(`  manifest ${judged}/${candidates.length}（退避累计 ${backoffCount} 次）`);
     if (status === 404) {
       c.unpublished = true;
       unpublished++;
@@ -351,8 +365,11 @@ async function main() {
   const pendingTop = alive.slice(0, POPULAR_COUNT).filter((c) => c.pending);
   if (pendingTop.length) {
     console.log(`step5 jsDelivr 文件树判定（前 ${POPULAR_COUNT} 中 pending ${pendingTop.length} 个）…`);
+    let jdDone = 0;
     await mapLimit(pendingTop, 8, async (c) => {
       const r = await judgeByFileTree(c.name, c.version);
+      jdDone++;
+      if (jdDone % 25 === 0) console.log(`  jsdelivr ${jdDone}/${pendingTop.length}`);
       c.categories = r.categories;
       c.installable = r.installable;
       c.pending = false;
