@@ -13,6 +13,11 @@ on:
   schedule:
     - cron: "0 21 * * *" # UTC 21:00 = 北京时间次日 05:00
   workflow_dispatch:
+    inputs:
+      force_gitee:
+        description: 对齐 Gitee 历史（仅首次：Gitee 根提交与 GitHub 不同，需 force 一次）
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -98,10 +103,15 @@ jobs:
         if: steps.update.outputs.changed == 'yes'
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          FORCE_GITEE: ${{ inputs.force_gitee && 'yes' || 'no' }}
         run: |
           git remote add gitee "https://gitee.com/wangzwa/jishu-registry.git"
           git config credential.https://gitee.com.helper '!f() { echo "username=wangzwa"; echo "password=${GITEE_TOKEN}"; }; f'
-          git push gitee master
+          if [ "$FORCE_GITEE" = "yes" ]; then
+            git push --force gitee master
+          else
+            git push gitee master
+          fi
 
       - name: 摘要
         if: always()

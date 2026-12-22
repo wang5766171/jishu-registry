@@ -63,10 +63,21 @@ if (shards < 1 || shard < 0 || shard >= shards) {
 const t0 = Date.now();
 console.log(`== 分片 ${shard}/${shards} 采集 ${new Date().toISOString()} ==`);
 
-// 1. 搜索（每个分片都全量搜一遍拿完整名单，按下标切片；各片搜索间隔几秒，集合基本一致）
+/** 包名 → 分片号（FNV-1a，确定性：同一名字永远归同一片，与搜索顺序无关） */
+function hashShard(name, n) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < name.length; i++) {
+    h ^= name.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0) % n;
+}
+
+// 1. 搜索（每片都全量搜一遍；按下标的切片会因为搜索顺序漂移而覆盖不齐，
+//    实测 20 片并集只有 3954/5250——改按包名哈希认领：每个名字全局只属一片，覆盖稳定）
 const candidates = await searchAllPackages({ limit, maxPages });
 console.log(`step1 搜索：共 ${candidates.length} 个候选（本轮 limit=${limit || "无"}）`);
-const slice = candidates.filter((_, i) => i % shards === shard);
+const slice = candidates.filter((c) => hashShard(c.name, shards) === shard);
 const scopedCount = slice.filter((c) => c.name.startsWith("@")).length;
 console.log(`step2 本片：${slice.length} 个（scope ${scopedCount}）`);
 
